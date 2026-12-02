@@ -63,6 +63,7 @@ from . import platform_util as pu
 from . import post_build_cleanup as pbc
 from . import romfs_languages
 from . import s2arm_builder
+from . import seen_shaders
 from . import upstream_store
 from .i18n import Lang
 from .l10n import t
@@ -366,6 +367,13 @@ class Model(QObject):
         else:
             self.auto_fetch_cheats = bool(raw_fetch_cheats)
         self._queued_auto_fetch_cheats: bool | None = None
+        # Fast shader build (--seen-shaders) for iPhone builds. Off by default and never remembered as on
+        # for a game that does not qualify: should_pass_ios_seen_shaders() decides per build.
+        raw_seen = self.settings.value('iosSeenShadersOnly', False)
+        if isinstance(raw_seen, str):
+            self.ios_seen_shaders = raw_seen.strip().lower() in ('1', 'true', 'yes', 'on')
+        else:
+            self.ios_seen_shaders = bool(raw_seen)
         self._queued_cheat_dir = ''
         self._queued_cheat_file = ''
         raw_sep_romfs = self.settings.value('oneGameSeparateRomfs', False)
@@ -966,6 +974,27 @@ class Model(QObject):
             self.settings.setValue('autoFetchCheats', val)
         except Exception:
             pass
+
+    def set_ios_seen_shaders(self, enabled: bool) -> None:
+        val = bool(enabled)
+        self.ios_seen_shaders = val
+        try:
+            self.settings.setValue('iosSeenShadersOnly', val)
+        except Exception:
+            pass
+
+    def ios_seen_shaders_info(self, title_id: str | None) -> 'seen_shaders.SeenShadersInfo | None':
+        """What a fast shader build saves for this game on an iPhone, None when it does not qualify
+        (no shader_seen.tsv, no ios_seen_shaders in its profile, or an engine without the option)."""
+        if self.target == 'mac-app':
+            return None
+        return seen_shaders.eligible(title_id, self.engine_path)
+
+    def should_pass_ios_seen_shaders(self, title_id: str | None) -> bool:
+        """Execution-time guard, per title ID: the switch is on, the build is an iPhone one, and the game
+        qualifies. Mirrors BuildStore.shouldPassIOSSeenShaders on the Mac, so a mixed queue never hands
+        --seen-shaders to a game whose build would refuse it."""
+        return bool(self.ios_seen_shaders) and self.ios_seen_shaders_info(title_id) is not None
 
     def supports_cheat_dir(self) -> bool:
         f = Path(self.engine_path, 'scripts', 'build_ipa_from_nsp.py')
@@ -4443,6 +4472,11 @@ class Model(QObject):
         if '--fetch-cheats' in cheat_args:
             self.log(self.t('msg.fetchCheatsOn') + '\n')
         args += cheat_args
+        # Fast shader build: only for the explicit full build below (a seed-based fast refresh does not
+        # get it, so a rebuild never silently turns into a partial one).
+        if not mac_app and self.should_pass_ios_seen_shaders(tid_hex):
+            args.append('--seen-shaders')
+            self.log(self.t('msg.iosSeenShadersOn') + '\n')
         flag = self.override.take()   # for this build only: the next one asks again
         args = bf.arguments(args, flag)
 

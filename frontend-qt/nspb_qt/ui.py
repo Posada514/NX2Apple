@@ -2247,6 +2247,42 @@ class MainWindow(QMainWindow):
         rch_lay.addWidget(self.auto_fetch_cheats_switch)
         grp.add_row(r_cheats)
 
+        # Fast shader build (--seen-shaders) for iPhone builds. Shown only for a game that qualifies
+        # (shader_seen.tsv plus ios_seen_shaders in its profile, on an engine whose script supports it).
+        self.seen_shaders_row = QWidget()
+        sv_outer = QVBoxLayout(self.seen_shaders_row)
+        sv_outer.setContentsMargins(0, 0, 0, 0)
+        sv_outer.setSpacing(0)
+        sv_div_wrap = QWidget()
+        sv_div_lay = QHBoxLayout(sv_div_wrap)
+        sv_div_lay.setContentsMargins(18, 0, 18, 0)
+        sv_div = QFrame()
+        sv_div.setObjectName('divider')
+        sv_div_lay.addWidget(sv_div)
+        sv_outer.addWidget(sv_div_wrap)
+        sv_body = QWidget()
+        sv_lay = QHBoxLayout(sv_body)
+        sv_lay.setContentsMargins(18, 12, 18, 12)
+        sv_lay.setSpacing(12)
+        svcol = QVBoxLayout()
+        svcol.setSpacing(2)
+        self.seen_shaders_title_lbl = QLabel(self.m.t('opt.iosSeenShaders'))
+        self.seen_shaders_title_lbl.setObjectName('rowTitle')
+        self.seen_shaders_note_lbl = QLabel('')
+        self.seen_shaders_note_lbl.setObjectName('muted')
+        self.seen_shaders_note_lbl.setWordWrap(True)
+        svcol.addWidget(self.seen_shaders_title_lbl)
+        svcol.addWidget(self.seen_shaders_note_lbl)
+        sv_lay.addLayout(svcol, 1)
+        self.seen_shaders_switch = LauncherSwitch(self.m.ios_seen_shaders)
+        self.seen_shaders_switch.toggled.connect(self._on_seen_shaders_toggled)
+        sv_lay.addWidget(self.seen_shaders_switch)
+        sv_outer.addWidget(sv_body)
+        self.seen_shaders_row.setVisible(False)
+        self._seen_shaders_sig: tuple | None = None
+        self._seen_shaders_info = None
+        grp.add_row(self.seen_shaders_row)
+
         return grp
 
     def _on_bc_toggled(self, checked: bool) -> None:
@@ -2254,6 +2290,40 @@ class MainWindow(QMainWindow):
 
     def _on_auto_fetch_cheats_toggled(self, checked: bool) -> None:
         self.m.set_auto_fetch_cheats(checked)
+
+    def _on_seen_shaders_toggled(self, checked: bool) -> None:
+        self.m.set_ios_seen_shaders(checked)
+
+    def _seen_shaders_note_text(self) -> str:
+        info = self._seen_shaders_info
+        if info is None:
+            return ''
+        if info.total > 0:
+            return self.m.t('opt.iosSeenShaders.note', info.seen, info.total)
+        return self.m.t('opt.iosSeenShaders.noteNoTotal', info.seen)
+
+    def _refresh_seen_shaders_row(self) -> None:
+        """Show the fast shader build switch only for a qualifying game. The lookup reads the game's profile
+        files (cached by their metadata), and the title ID can need the package opened, so it is redone only
+        when the inputs change."""
+        m = self.m
+        folder = m.game_folder
+        sig = (m.base_path, m.keys_path, str(getattr(folder, 'script_input', '') or ''), m.target, m.engine_path)
+        if sig != self._seen_shaders_sig:
+            self._seen_shaders_sig = sig
+            try:
+                self._seen_shaders_info = m.ios_seen_shaders_info(m.build_key) if (m.base_path or folder is not None) else None
+            except Exception:
+                self._seen_shaders_info = None
+            self.seen_shaders_note_lbl.setText(self._seen_shaders_note_text())
+        visible = self._seen_shaders_info is not None
+        if self.seen_shaders_row.isHidden() == visible:
+            self.seen_shaders_row.setVisible(visible)
+        if self.seen_shaders_switch.isChecked() != m.ios_seen_shaders:
+            self.seen_shaders_switch.blockSignals(True)
+            self.seen_shaders_switch.setChecked(m.ios_seen_shaders)
+            self.seen_shaders_switch.blockSignals(False)
+        self.seen_shaders_switch.setEnabled(not m.running)
 
     def _open_library_cheats(self, g: lib.LibraryGame) -> None:
         dlg = CheatsDialog(self.m, g, self)
@@ -3776,6 +3846,8 @@ class MainWindow(QMainWindow):
         self.auto_fetch_cheats_title_lbl.setText(t('opt.autoFetchCheats'))
         self.auto_fetch_cheats_note_lbl.setText(t('opt.autoFetchCheats.note'))
         self.build_cheats_btn.setText(t('cheats.menu'))
+        self.seen_shaders_title_lbl.setText(t('opt.iosSeenShaders'))
+        self.seen_shaders_note_lbl.setText(self._seen_shaders_note_text())
 
         self.stages_card.set_title(t('prog.title'))
         self.log_group.set_title(t('build.log'))
@@ -4275,6 +4347,7 @@ class MainWindow(QMainWindow):
             self.auto_fetch_cheats_switch.blockSignals(True)
             self.auto_fetch_cheats_switch.setChecked(self.m.auto_fetch_cheats)
             self.auto_fetch_cheats_switch.blockSignals(False)
+        self._refresh_seen_shaders_row()
         # A previous export can still be revealed or copied to a drive.
         self.install_group.setVisible(expanded or os.path.exists(self._effective_ipa_path())
                                       or os.path.isdir(self._effective_archive_path()))
