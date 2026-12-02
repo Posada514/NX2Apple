@@ -1,0 +1,440 @@
+diff --git a/frontend-qt/nspb_qt/model.py b/frontend-qt/nspb_qt/model.py
+index 8acf96f..a77822f 100644
+--- a/frontend-qt/nspb_qt/model.py
++++ b/frontend-qt/nspb_qt/model.py
+@@ -63,6 +63,7 @@ from . import platform_util as pu
+ from . import post_build_cleanup as pbc
+ from . import romfs_languages
+ from . import s2arm_builder
++from . import seen_shaders
+ from . import upstream_store
+ from .i18n import Lang
+ from .l10n import t
+@@ -366,6 +367,13 @@ class Model(QObject):
+         else:
+             self.auto_fetch_cheats = bool(raw_fetch_cheats)
+         self._queued_auto_fetch_cheats: bool | None = None
++        # Fast shader build (--seen-shaders) for iPhone builds. Off by default and never remembered as on
++        # for a game that does not qualify: should_pass_ios_seen_shaders() decides per build.
++        raw_seen = self.settings.value('iosSeenShadersOnly', False)
++        if isinstance(raw_seen, str):
++            self.ios_seen_shaders = raw_seen.strip().lower() in ('1', 'true', 'yes', 'on')
++        else:
++            self.ios_seen_shaders = bool(raw_seen)
+         self._queued_cheat_dir = ''
+         self._queued_cheat_file = ''
+         raw_sep_romfs = self.settings.value('oneGameSeparateRomfs', False)
+@@ -967,6 +975,27 @@ class Model(QObject):
+         except Exception:
+             pass
+ 
++    def set_ios_seen_shaders(self, enabled: bool) -> None:
++        val = bool(enabled)
++        self.ios_seen_shaders = val
++        try:
++            self.settings.setValue('iosSeenShadersOnly', val)
++        except Exception:
++            pass
++
++    def ios_seen_shaders_info(self, title_id: str | None) -> 'seen_shaders.SeenShadersInfo | None':
++        """What a fast shader build saves for this game on an iPhone, None when it does not qualify
++        (no shader_seen.tsv, no ios_seen_shaders in its profile, or an engine without the option)."""
++        if self.target == 'mac-app':
++            return None
++        return seen_shaders.eligible(title_id, self.engine_path)
++
++    def should_pass_ios_seen_shaders(self, title_id: str | None) -> bool:
++        """Execution-time guard, per title ID: the switch is on, the build is an iPhone one, and the game
++        qualifies. Mirrors BuildStore.shouldPassIOSSeenShaders on the Mac, so a mixed queue never hands
++        --seen-shaders to a game whose build would refuse it."""
++        return bool(self.ios_seen_shaders) and self.ios_seen_shaders_info(title_id) is not None
++
+     def supports_cheat_dir(self) -> bool:
+         f = Path(self.engine_path, 'scripts', 'build_ipa_from_nsp.py')
+         if not f.is_file() and engine.has_engine_tool(self.repo_path):
+@@ -4443,6 +4472,11 @@ class Model(QObject):
+         if '--fetch-cheats' in cheat_args:
+             self.log(self.t('msg.fetchCheatsOn') + '\n')
+         args += cheat_args
++        # Fast shader build: only for the explicit full build below (a seed-based fast refresh does not
++        # get it, so a rebuild never silently turns into a partial one).
++        if not mac_app and self.should_pass_ios_seen_shaders(tid_hex):
++            args.append('--seen-shaders')
++            self.log(self.t('msg.iosSeenShadersOn') + '\n')
+         flag = self.override.take()   # for this build only: the next one asks again
+         args = bf.arguments(args, flag)
+ 
+diff --git a/frontend-qt/nspb_qt/seen_shaders.py b/frontend-qt/nspb_qt/seen_shaders.py
+new file mode 100644
+index 0000000..18c21c2
+--- /dev/null
++++ b/frontend-qt/nspb_qt/seen_shaders.py
+@@ -0,0 +1,161 @@
++"""Fast shader build for iPhone builds: whether `--seen-shaders` is valid for a game, and how big the saving is.
++
++The Mac launcher decides this in `frontend/Sources/NXCore/SeenShadersProfile.swift` and
++`RepoLayout.supportsIOSSeenShaders`; this module is the same rule for the Qt (Windows) front end. The build
++script (`scripts/build_ipa_from_nsp.py`) stops for a profile that does not qualify, so the launcher checks first
++and never passes the flag where the build would refuse it or silently skip it.
++
++A game qualifies for an iPhone fast shader build when all of these hold:
++  * the engine's build script takes `--seen-shaders`, knows `ios_seen_shaders` and `DM_PARTIAL_SHADERS`;
++  * `dm/games/<TITLE ID>/shader_seen.tsv` lists at least one shader key;
++  * `dm/games/<TITLE ID>/game.tsv` says `ios_seen_shaders 1` and its graphics API is NVN (or unset);
++  * when `shader_map.tsv` exists, the seen list is smaller than the map (otherwise nothing would be saved).
++
++Results are cached by file metadata, so the Builds page can ask on every refresh without re-reading a map of
++130,000 lines.
++"""
++from __future__ import annotations
++
++import os
++import re
++import threading
++from dataclasses import dataclass
++from pathlib import Path
++
++_HEX16 = re.compile(r'^[0-9A-Fa-f]{16}$')
++_BUILD_SCRIPT = ('scripts', 'build_ipa_from_nsp.py')
++
++
++@dataclass(frozen=True)
++class SeenShadersInfo:
++    """`seen` shaders would be built out of `total` (0 when the profile has no `shader_map.tsv`)."""
++    seen: int
++    total: int
++
++
++_lock = threading.Lock()
++_cache: dict[str, tuple[tuple, SeenShadersInfo | None]] = {}
++
++
++def normalize_title_id(raw: str | None) -> str | None:
++    """The 16-digit upper-case hex title ID, or None for anything else."""
++    s = (raw or '').strip()
++    return s.upper() if _HEX16.match(s) else None
++
++
++def supports_ios_seen_shaders(engine_root: str | os.PathLike[str]) -> bool:
++    """Whether the engine's build script supports a partial iPhone shader build at all."""
++    try:
++        text = Path(engine_root, *_BUILD_SCRIPT).read_text(encoding='utf-8', errors='replace')
++    except OSError:
++        return False
++    return (('--seen-shaders' in text)
++            and 'ios_seen_shaders' in text
++            and 'DM_PARTIAL_SHADERS' in text)
++
++
++def _stamp(path: Path) -> tuple[int, int] | None:
++    try:
++        st = path.stat()
++    except OSError:
++        return None
++    return (st.st_size, st.st_mtime_ns)
++
++
++def _read_profile_flags(game_tsv: Path) -> tuple[bool, bool]:
++    """(is_nvn, supports_ios) from game.tsv. A profile without game.tsv is NVN but has no iOS support."""
++    try:
++        text = game_tsv.read_text(encoding='utf-8', errors='replace')
++    except OSError:
++        return True, False
++    is_nvn = True
++    supports_ios = False
++    for raw in text.splitlines():
++        line = raw.strip()
++        if not line or line.startswith('#'):
++            continue
++        parts = re.split(r'[\t ]+', line, maxsplit=1)
++        if len(parts) != 2:
++            continue
++        key, value = parts[0], parts[1].strip().lower()
++        if key == 'graphics':
++            is_nvn = value == '' or value == 'nvn'
++        elif key == 'ios_seen_shaders' and value == '1':
++            supports_ios = True
++    return is_nvn, supports_ios
++
++
++def _count_seen_keys(path: Path) -> int | None:
++    """Unique 16-hex shader keys at line starts (`build_ipa_from_nsp.py:seen_listed`)."""
++    keys: set[str] = set()
++    try:
++        with path.open('r', encoding='utf-8', errors='replace') as f:
++            for line in f:
++                line = line.rstrip('\r\n')
++                if len(line) < 16 or not _HEX16.match(line[:16]):
++                    continue
++                if len(line) == 16 or line[16] in '\t ':
++                    keys.add(line[:16].lower())
++    except OSError:
++        return None
++    return len(keys)
++
++
++def _count_map_rows(path: Path) -> int | None:
++    """Data rows of shader_map.tsv: no blank lines, no `#` comments, not the `package<TAB>` header."""
++    n = 0
++    try:
++        with path.open('r', encoding='utf-8', errors='replace') as f:
++            for line in f:
++                s = line.lstrip(' \t').rstrip('\r\n')
++                if not s.strip() or s.startswith('#') or s.startswith('package\t'):
++                    continue
++                n += 1
++    except OSError:
++        return None
++    return n
++
++
++def inspect(title_id: str | None, engine_root: str | os.PathLike[str] | None) -> SeenShadersInfo | None:
++    """The saving a fast iPhone shader build gives this game, or None when it does not qualify."""
++    tid = normalize_title_id(title_id)
++    if not tid or not engine_root:
++        return None
++    base = Path(engine_root, 'dm', 'games', tid)
++    seen_p, map_p, game_p = base / 'shader_seen.tsv', base / 'shader_map.tsv', base / 'game.tsv'
++    seen_stamp = _stamp(seen_p)
++    if seen_stamp is None:
++        return None
++    stamp = (seen_stamp, _stamp(map_p), _stamp(game_p))
++    key = str(base)
++    with _lock:
++        hit = _cache.get(key)
++        if hit is not None and hit[0] == stamp:
++            return hit[1]
++
++    info: SeenShadersInfo | None = None
++    is_nvn, supports_ios = _read_profile_flags(game_p)
++    if is_nvn and supports_ios:
++        seen = _count_seen_keys(seen_p)
++        if seen:
++            if map_p.is_file():
++                total = _count_map_rows(map_p)
++                if total is not None and seen < total:
++                    info = SeenShadersInfo(seen, total)
++            else:
++                info = SeenShadersInfo(seen, 0)
++    with _lock:
++        _cache[key] = (stamp, info)
++    return info
++
++
++def eligible(title_id: str | None, engine_root: str | os.PathLike[str] | None) -> SeenShadersInfo | None:
++    """`inspect`, and only when the engine's script supports the flag for iPhone builds."""
++    if not engine_root or not supports_ios_seen_shaders(engine_root):
++        return None
++    return inspect(title_id, engine_root)
++
++
++def clear_cache_for_testing() -> None:
++    with _lock:
++        _cache.clear()
+diff --git a/frontend-qt/nspb_qt/ui.py b/frontend-qt/nspb_qt/ui.py
+index 0c4d662..38a6eea 100644
+--- a/frontend-qt/nspb_qt/ui.py
++++ b/frontend-qt/nspb_qt/ui.py
+@@ -2247,6 +2247,42 @@ class MainWindow(QMainWindow):
+         rch_lay.addWidget(self.auto_fetch_cheats_switch)
+         grp.add_row(r_cheats)
+ 
++        # Fast shader build (--seen-shaders) for iPhone builds. Shown only for a game that qualifies
++        # (shader_seen.tsv plus ios_seen_shaders in its profile, on an engine whose script supports it).
++        self.seen_shaders_row = QWidget()
++        sv_outer = QVBoxLayout(self.seen_shaders_row)
++        sv_outer.setContentsMargins(0, 0, 0, 0)
++        sv_outer.setSpacing(0)
++        sv_div_wrap = QWidget()
++        sv_div_lay = QHBoxLayout(sv_div_wrap)
++        sv_div_lay.setContentsMargins(18, 0, 18, 0)
++        sv_div = QFrame()
++        sv_div.setObjectName('divider')
++        sv_div_lay.addWidget(sv_div)
++        sv_outer.addWidget(sv_div_wrap)
++        sv_body = QWidget()
++        sv_lay = QHBoxLayout(sv_body)
++        sv_lay.setContentsMargins(18, 12, 18, 12)
++        sv_lay.setSpacing(12)
++        svcol = QVBoxLayout()
++        svcol.setSpacing(2)
++        self.seen_shaders_title_lbl = QLabel(self.m.t('opt.iosSeenShaders'))
++        self.seen_shaders_title_lbl.setObjectName('rowTitle')
++        self.seen_shaders_note_lbl = QLabel('')
++        self.seen_shaders_note_lbl.setObjectName('muted')
++        self.seen_shaders_note_lbl.setWordWrap(True)
++        svcol.addWidget(self.seen_shaders_title_lbl)
++        svcol.addWidget(self.seen_shaders_note_lbl)
++        sv_lay.addLayout(svcol, 1)
++        self.seen_shaders_switch = LauncherSwitch(self.m.ios_seen_shaders)
++        self.seen_shaders_switch.toggled.connect(self._on_seen_shaders_toggled)
++        sv_lay.addWidget(self.seen_shaders_switch)
++        sv_outer.addWidget(sv_body)
++        self.seen_shaders_row.setVisible(False)
++        self._seen_shaders_sig: tuple | None = None
++        self._seen_shaders_info = None
++        grp.add_row(self.seen_shaders_row)
++
+         return grp
+ 
+     def _on_bc_toggled(self, checked: bool) -> None:
+@@ -2255,6 +2291,40 @@ class MainWindow(QMainWindow):
+     def _on_auto_fetch_cheats_toggled(self, checked: bool) -> None:
+         self.m.set_auto_fetch_cheats(checked)
+ 
++    def _on_seen_shaders_toggled(self, checked: bool) -> None:
++        self.m.set_ios_seen_shaders(checked)
++
++    def _seen_shaders_note_text(self) -> str:
++        info = self._seen_shaders_info
++        if info is None:
++            return ''
++        if info.total > 0:
++            return self.m.t('opt.iosSeenShaders.note', info.seen, info.total)
++        return self.m.t('opt.iosSeenShaders.noteNoTotal', info.seen)
++
++    def _refresh_seen_shaders_row(self) -> None:
++        """Show the fast shader build switch only for a qualifying game. The lookup reads the game's profile
++        files (cached by their metadata), and the title ID can need the package opened, so it is redone only
++        when the inputs change."""
++        m = self.m
++        folder = m.game_folder
++        sig = (m.base_path, m.keys_path, str(getattr(folder, 'script_input', '') or ''), m.target, m.engine_path)
++        if sig != self._seen_shaders_sig:
++            self._seen_shaders_sig = sig
++            try:
++                self._seen_shaders_info = m.ios_seen_shaders_info(m.build_key) if (m.base_path or folder is not None) else None
++            except Exception:
++                self._seen_shaders_info = None
++            self.seen_shaders_note_lbl.setText(self._seen_shaders_note_text())
++        visible = self._seen_shaders_info is not None
++        if self.seen_shaders_row.isHidden() == visible:
++            self.seen_shaders_row.setVisible(visible)
++        if self.seen_shaders_switch.isChecked() != m.ios_seen_shaders:
++            self.seen_shaders_switch.blockSignals(True)
++            self.seen_shaders_switch.setChecked(m.ios_seen_shaders)
++            self.seen_shaders_switch.blockSignals(False)
++        self.seen_shaders_switch.setEnabled(not m.running)
++
+     def _open_library_cheats(self, g: lib.LibraryGame) -> None:
+         dlg = CheatsDialog(self.m, g, self)
+         dlg.exec()
+@@ -3776,6 +3846,8 @@ class MainWindow(QMainWindow):
+         self.auto_fetch_cheats_title_lbl.setText(t('opt.autoFetchCheats'))
+         self.auto_fetch_cheats_note_lbl.setText(t('opt.autoFetchCheats.note'))
+         self.build_cheats_btn.setText(t('cheats.menu'))
++        self.seen_shaders_title_lbl.setText(t('opt.iosSeenShaders'))
++        self.seen_shaders_note_lbl.setText(self._seen_shaders_note_text())
+ 
+         self.stages_card.set_title(t('prog.title'))
+         self.log_group.set_title(t('build.log'))
+@@ -4275,6 +4347,7 @@ class MainWindow(QMainWindow):
+             self.auto_fetch_cheats_switch.blockSignals(True)
+             self.auto_fetch_cheats_switch.setChecked(self.m.auto_fetch_cheats)
+             self.auto_fetch_cheats_switch.blockSignals(False)
++        self._refresh_seen_shaders_row()
+         # A previous export can still be revealed or copied to a drive.
+         self.install_group.setVisible(expanded or os.path.exists(self._effective_ipa_path())
+                                       or os.path.isdir(self._effective_archive_path()))
+diff --git a/frontend-qt/tests/test_seen_shaders.py b/frontend-qt/tests/test_seen_shaders.py
+new file mode 100644
+index 0000000..0dbd81f
+--- /dev/null
++++ b/frontend-qt/tests/test_seen_shaders.py
+@@ -0,0 +1,96 @@
++"""Fast shader build (--seen-shaders) on iPhone builds from the Qt front end: when a game qualifies.
++The rule is the Mac launcher's (frontend/Sources/NXCore/SeenShadersProfile.swift, RepoLayout.supportsIOSSeenShaders)."""
++from __future__ import annotations
++
++import importlib
++import shutil
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[2]
++sys.path.insert(0, str(ROOT / 'frontend-qt'))
++
++ss = importlib.import_module('nspb_qt.seen_shaders')
++
++TID = '0100A00019DE0000'
++KEY = 'a' * 16
++SCRIPT_OK = "p.add_argument('--seen-shaders')\nios_seen_shaders = 1\nenv['DM_PARTIAL_SHADERS'] = '1'\n"
++
++
++class SeenShadersTests(unittest.TestCase):
++    def setUp(self):
++        self.r = Path(tempfile.mkdtemp(prefix='qt-seen-'))
++        self.addCleanup(shutil.rmtree, self.r, True)
++        ss.clear_cache_for_testing()
++
++    def put(self, rel: str, text: str) -> None:
++        f = self.r / rel
++        f.parent.mkdir(parents=True, exist_ok=True)
++        f.write_text(text)
++
++    def profile(self, *, game='graphics\tnvn\nios_seen_shaders\t1\n', seen=None, shader_map=None, tid=TID):
++        base = f'dm/games/{tid}'
++        if game is not None:
++            self.put(f'{base}/game.tsv', game)
++        if seen is not None:
++            self.put(f'{base}/shader_seen.tsv', seen)
++        if shader_map is not None:
++            self.put(f'{base}/shader_map.tsv', shader_map)
++
++    def test_qualifying_profile_counts_unique_seen_keys_against_the_map(self):
++        rows = ''.join(f'{i:016x}\tx\n' for i in range(10))
++        self.profile(seen=f'{KEY}\n{KEY}\tdup\n{"b" * 16} note\n',
++                     shader_map='# c\npackage\tkey\n' + rows)
++        self.assertEqual(ss.inspect(TID, self.r), ss.SeenShadersInfo(2, 10))
++
++    def test_no_map_is_still_valid_with_unknown_total(self):
++        self.profile(seen=KEY + '\n')
++        self.assertEqual(ss.inspect(TID, self.r), ss.SeenShadersInfo(1, 0))
++
++    def test_needs_ios_seen_shaders_in_the_profile(self):
++        self.profile(game='graphics\tnvn\n', seen=KEY + '\n')
++        self.assertIsNone(ss.inspect(TID, self.r))
++        ss.clear_cache_for_testing()
++        self.profile(game=None, seen=KEY + '\n')   # no game.tsv: NVN, but no iOS support
++        (self.r / 'dm/games' / TID / 'game.tsv').unlink(missing_ok=True)
++        self.assertIsNone(ss.inspect(TID, self.r))
++
++    def test_non_nvn_profile_is_refused(self):
++        self.profile(game='graphics\tvulkan\nios_seen_shaders\t1\n', seen=KEY + '\n')
++        self.assertIsNone(ss.inspect(TID, self.r))
++
++    def test_missing_or_empty_seen_list_is_refused(self):
++        self.profile()
++        self.assertIsNone(ss.inspect(TID, self.r))
++        self.profile(seen='# nothing\nnot-a-key\n')
++        self.assertIsNone(ss.inspect(TID, self.r))
++
++    def test_seen_list_covering_the_whole_map_saves_nothing(self):
++        self.profile(seen=f'{KEY}\n', shader_map=f'package\tk\n{KEY}\tx\n')
++        self.assertIsNone(ss.inspect(TID, self.r))
++
++    def test_bad_title_ids_never_match(self):
++        self.profile(seen=KEY + '\n')
++        for bad in (None, '', 'xyz', TID[:-1], TID + '0', 'game-0123abcd'):
++            self.assertIsNone(ss.inspect(bad, self.r))
++        self.assertEqual(ss.inspect(TID.lower(), self.r), ss.SeenShadersInfo(1, 0))
++
++    def test_engine_script_must_support_the_option(self):
++        self.profile(seen=KEY + '\n')
++        self.assertIsNone(ss.eligible(TID, self.r))                       # no script
++        self.put('scripts/build_ipa_from_nsp.py', "p.add_argument('--seen-shaders')\n")
++        self.assertIsNone(ss.eligible(TID, self.r))                       # a Mac-only script
++        self.put('scripts/build_ipa_from_nsp.py', SCRIPT_OK)
++        self.assertEqual(ss.eligible(TID, self.r), ss.SeenShadersInfo(1, 0))
++
++    def test_result_follows_the_files_not_a_stale_cache(self):
++        self.profile(seen=KEY + '\n')
++        self.assertEqual(ss.inspect(TID, self.r), ss.SeenShadersInfo(1, 0))
++        self.put(f'dm/games/{TID}/shader_seen.tsv', f'{KEY}\n{"c" * 16}\n')
++        self.assertEqual(ss.inspect(TID, self.r), ss.SeenShadersInfo(2, 0))
++
++
++if __name__ == '__main__':
++    unittest.main()
