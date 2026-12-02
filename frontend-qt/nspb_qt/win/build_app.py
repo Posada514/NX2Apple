@@ -976,6 +976,35 @@ def build_pso_archive(repo: Path, w: Path, game: str, gd: Path, gp, gfx: str,
     return pso
 
 
+def check_shader_stamp(repo: Path, lib: Path, game: str, gd: Path, v: str, env, *, partial: bool) -> None:
+    """Refuse iOS shader libraries that are not a full build of this profile's current tables.
+
+    The stamp `dmsh_build.py` writes (`inputs.tsv`) names the game and the digest of its profile's shader
+    inputs, and `c1_full.tsv` (made by the same full build) names that digest. `build_ipa.sh` compares both and
+    refuses libraries from another profile state; without the comparison a stale library set would be packed
+    silently. A partial library (`--seen-shaders` sets DM_PARTIAL_SHADERS=1) is never a full build, so neither
+    comparison can hold and `build_ipa.sh` skips them: so does this.
+    """
+    if partial:
+        t('partial iOS shaders (DM_PARTIAL_SHADERS=1): skipping full inputs.tsv and c1_full.tsv stamp check')
+        return
+    inputs = py(repo / 'dm/gfx/tools/dmsh_chain.py', '--inputs', env=dict(env, DM_GAME=game))
+    if inputs:
+        lines = shader_lib_stamp_lines(repo, lib)
+        if f'game\t{game}' not in lines or f'inputs\t{inputs}' not in lines:
+            die(f'the iOS shader libraries at {lib} are not a full build from '
+                f'this profile\'s current tables (inputs {inputs}): build them again')
+    c1 = gd / 'c1_full.tsv'
+    try:
+        first = c1.read_text(encoding='utf-8').splitlines()[0]
+    except (OSError, IndexError):
+        first = ''
+    c1_prefix = f'# chain b-{v} inputs {inputs}'
+    if inputs and first != c1_prefix and not first.startswith(c1_prefix + ' '):
+        die(f'{c1} is missing or not made from these libraries (chain {v}, inputs {inputs}): '
+            'a full shader build makes it')
+
+
 def resolve_bundle_id(game: str, env: Mapping[str, str]) -> str:
     """Resolve the iOS bundle ID for a single-game build or DmGame framework."""
     explicit = env.get('DM_BUNDLE_ID')
@@ -999,6 +1028,7 @@ def main(argv: list[str] | None = None) -> int:
             'xcodegen; on Windows the IPA is packed directly (drop the option)')
     env = os.environ
     repo = Path(env.get('NSPB_REPO') or _engine_root())
+    partial_shaders = (env.get('DM_PARTIAL_SHADERS') or '0').strip() == '1'
 
     game = env.get('GAME') or die('GAME is not set (the game profile ID)')
     w = Path(env.get('W') or die('W is not set (the work folder)'))
@@ -1127,27 +1157,7 @@ def main(argv: list[str] | None = None) -> int:
         msldir = f'b-{v}'
         if not shader_lib_has(repo, msl_ios / msldir):
             die(f'no iOS shader libraries at {msl_ios}/{msldir} (the shader step must run first)')
-        # The stamp `dmsh_build.py` writes names the game and the digest of its profile's
-        # shader inputs. `build_ipa.sh` compares both and refuses libraries from another
-        # profile state; without the comparison a stale library set would be packed silently.
-        inputs = py(repo / 'dm/gfx/tools/dmsh_chain.py', '--inputs',
-                    env=dict(env, DM_GAME=game))
-        if inputs:
-            lines = shader_lib_stamp_lines(repo, msl_ios / msldir)
-            if f'game\t{game}' not in lines or f'inputs\t{inputs}' not in lines:
-                die(f'the iOS shader libraries at {msl_ios}/{msldir} are not a full build from '
-                    f'this profile\'s current tables (inputs {inputs}): build them again')
-        # c1_full.tsv is made by the same full build and names the digest; the host ignores a
-        # table whose header does not match its library
-        c1 = gd / 'c1_full.tsv'
-        try:
-            first = c1.read_text(encoding='utf-8').splitlines()[0]
-        except (OSError, IndexError):
-            first = ''
-        c1_prefix = f'# chain b-{v} inputs {inputs}'
-        if inputs and first != c1_prefix and not first.startswith(c1_prefix + ' '):
-            die(f'{c1} is missing or not made from these libraries (chain {v}, inputs {inputs}): '
-                'a full shader build makes it')
+        check_shader_stamp(repo, msl_ios / msldir, game, gd, v, env, partial=partial_shaders)
 
     # --- the toolchain
     sdk = tc.ios_sdk() or die('no iPhoneOS SDK: download one in the app (Dependencies), or set '
@@ -1240,6 +1250,13 @@ def main(argv: list[str] | None = None) -> int:
                 'package\tindex\tstage\tdm_ctl_sha16\tsource\n',
                 encoding='utf-8',
             )
+    elif partial_shaders:
+        # a partial library has no full c1_full.tsv / cb_extent.tsv (build_ipa.sh omits them too)
+        src = gd / 'shader_map.tsv'
+        if not src.exists():
+            die(f'no {src} in the game profile (the shader step must run first)')
+        shutil.copy2(src, dmres)
+        t('partial iOS shaders (DM_PARTIAL_SHADERS=1): omitting c1_full.tsv and cb_extent.tsv')
     else:
         for f in ('shader_map.tsv', 'c1_full.tsv'):
             src = gd / f
@@ -1247,7 +1264,9 @@ def main(argv: list[str] | None = None) -> int:
                 die(f'no {src} in the game profile (the shader step must run first)')
             shutil.copy2(src, dmres)
     if gfx == 'nvn':
-        if (gd / 'cb_extent.tsv').exists():
+        if partial_shaders:
+            pass
+        elif (gd / 'cb_extent.tsv').exists():
             shutil.copy2(gd / 'cb_extent.tsv', dmres)
         else:
             t(f'no {gd}/cb_extent.tsv: the host copies whole uniform bindings')
