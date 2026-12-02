@@ -43,6 +43,7 @@ import codecs
 import ctypes
 import importlib.util
 import io
+import json
 import os
 import queue
 import re
@@ -76,6 +77,53 @@ REFUSED_OPTIONS = {
     '--platform': 'only "--platform ios" builds on Windows: the mac platforms run the game in '
                   'the Mac host, which boots the game\'s arm64 code',
 }
+
+
+#: `CreateProcess` takes a command line of at most 32,767 characters, and a longer one stops the build with
+#: `FileNotFoundError: [WinError 206] The filename or extension is too long`. A fast shader build
+#: (`--seen-shaders`) hands `dm/gfx/tools/own_compilers.py` every playtested shader key as its own argument
+#: (8,176 of them for Pokopia, about 139,000 characters), so the build never got past `[4/6] iOS shaders`.
+#: Some room is left under the limit for the interpreter's own quoting.
+CMDLINE_LIMIT = 30000
+
+_ARGFILE_RUNNER = '''\
+"""Run a Python script with an argument list read from a JSON file (a command line too long for Windows)."""
+import json
+import os
+import runpy
+import sys
+
+with open(sys.argv[1], encoding='utf-8') as f:
+    spec = json.load(f)
+script = spec['script']
+sys.argv = [script] + spec['args']
+sys.path.insert(0, os.path.dirname(os.path.abspath(script)))
+runpy.run_path(script, run_name='__main__')
+'''
+
+
+def spill_long_args(cmd: list[str], limit: int = CMDLINE_LIMIT) -> tuple[list[str], str | None]:
+    """Make a command whose command line is too long for Windows start anyway.
+
+    Only the shape `python script.py arg ...` can be rewritten: the arguments go to a JSON file and the
+    script runs through a small runner that restores `sys.argv`, the script's folder on `sys.path` and
+    `__main__`, so the script behaves as if it had been started directly (its exit status carries over).
+    Returns the command to run and the folder to delete afterwards, which is None when nothing changed.
+    """
+    if (len(cmd) < 3 or not str(cmd[1]).lower().endswith('.py')
+            or len(subprocess.list2cmdline([str(c) for c in cmd])) <= limit):
+        return cmd, None
+    spill = tempfile.mkdtemp(prefix='nspb-args-')
+    runner = Path(spill, 'run_with_argfile.py')
+    argfile = Path(spill, 'args.json')
+    try:
+        runner.write_text(_ARGFILE_RUNNER, encoding='utf-8')
+        argfile.write_text(json.dumps({'script': str(cmd[1]), 'args': [str(c) for c in cmd[2:]]}),
+                           encoding='utf-8')
+    except BaseException:
+        shutil.rmtree(spill, ignore_errors=True)
+        raise
+    return [cmd[0], str(runner), str(argfile)], spill
 
 
 def diagnose_empty_shader_log(log_text: str) -> str:
@@ -1331,7 +1379,14 @@ def patch(mod: ModuleType, repo: Path, *, j: int | None = None) -> None:
                 raise BuildError('--prepare-xcode needs Xcode and xcodegen: drop it on Windows')
             cmd = [sys.executable, str(Path(__file__).resolve().parent / 'build_app.py'),
                    *cmd[2:]]
-        res = _UPSTREAM_RUN(cmd, log, *a, **kw)
+        # A command line over Windows' limit (a fast shader build lists thousands of keys) goes through
+        # an argument file; `cmd` stays the original so the checks below still see the real script.
+        run_cmd, spill_dir = spill_long_args(cmd)
+        try:
+            res = _UPSTREAM_RUN(run_cmd, log, *a, **kw)
+        finally:
+            if spill_dir:
+                shutil.rmtree(spill_dir, ignore_errors=True)
         if (len(cmd) >= 2 and cmd[1].replace('\\', '/').endswith('dm/gfx/tools/shader_split.py')
                 and log is not None and Path(log).is_file()):
             text = Path(log).read_text(encoding='utf-8', errors='replace')
